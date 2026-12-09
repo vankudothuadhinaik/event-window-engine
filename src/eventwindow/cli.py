@@ -23,14 +23,26 @@ def file_digest(path: Path) -> str:
 
 
 def write_json(path: Path, value: Any) -> None:
-    atomic_write(path, json.dumps(value, indent=2, sort_keys=True) + "\n")
+    atomic_write(path, json.dumps(json_safe(value), indent=2, sort_keys=True) + "\n")
 
 
 def write_jsonl(path: Path, records: list[dict[str, Any]]) -> None:
     content = "".join(
-        json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n" for record in records
+        json.dumps(json_safe(record), sort_keys=True, separators=(",", ":")) + "\n"
+        for record in records
     )
     atomic_write(path, content)
+
+
+def json_safe(value: Any) -> Any:
+    """Convert Decimal values in report records to exact, JSON-serializable strings."""
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, dict):
+        return {key: json_safe(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [json_safe(item) for item in value]
+    return value
 
 
 def atomic_write(path: Path, content: str) -> None:
@@ -61,8 +73,11 @@ def load_or_create_engine(
 ) -> EventTimeEngine:
     if not checkpoint.exists():
         return EventTimeEngine(config)
-    with checkpoint.open(encoding="utf-8") as stream:
-        state = json.load(stream)
+    try:
+        with checkpoint.open(encoding="utf-8") as stream:
+            state = json.load(stream)
+    except json.JSONDecodeError as error:
+        raise ValueError("checkpoint is not valid JSON") from error
     return EventTimeEngine.from_state(state, config, source_digest)
 
 
@@ -88,39 +103,66 @@ def main() -> int:
     if args.max_records is not None and args.max_records < 1:
         parser.error("--max-records must be positive")
 
-    config = EngineConfig(
-        window_seconds=args.window_seconds,
-        out_of_order_seconds=args.out_of_order_seconds,
-        allowed_lateness_seconds=args.allowed_lateness_seconds,
-    )
+    try:
+        config = EngineConfig(
+            window_seconds=args.window_seconds,
+            out_of_order_seconds=args.out_of_order_seconds,
+            allowed_lateness_seconds=args.allowed_lateness_seconds,
+        )
+    except ValueError as error:
+        parser.error(str(error))
     source_digest = file_digest(input_path)
     output_dir = args.output_dir.resolve()
     checkpoint = output_dir / "checkpoint.json"
-    engine = load_or_create_engine(checkpoint, config, source_digest)
+    try:
+        engine = load_or_create_engine(checkpoint, config, source_digest)
+    except (OSError, ValueError) as error:
+        parser.error(f"cannot resume checkpoint: {error}; remove it to start from scratch")
     handled_this_run = 0
 
-    with input_path.open(encoding="utf-8") as stream:
+    def checkpoint_and_stop_if_requested() -> bool:
+        if engine.input_records and engine.input_records % args.checkpoint_every == 0:
+            write_json(checkpoint, engine.to_state(source_digest))
+        if args.max_records is not None and handled_this_run >= args.max_records:
+            write_json(checkpoint, engine.to_state(source_digest))
+            print(
+                f"Checkpoint saved after input line {engine.next_line}; "
+                "rerun the same command without --max-records to resume."
+            )
+            return True
+        return False
+
+    with input_path.open("rb") as stream:
         for line_number, line in enumerate(stream, start=1):
             if line_number <= engine.next_line:
                 continue
+            if not line.strip():
+                engine.next_line = line_number
+                continue
             try:
-                row = json.loads(line, parse_float=Decimal)
+                text = line.decode("utf-8")
+            except UnicodeDecodeError:
+                engine.reject(
+                    line_number,
+                    {"raw": line.decode("utf-8", errors="replace").rstrip("\r\n")},
+                    "invalid UTF-8",
+                )
+                handled_this_run += 1
+                if checkpoint_and_stop_if_requested():
+                    return 0
+                continue
+            try:
+                row = json.loads(text, parse_float=Decimal, parse_int=Decimal)
                 if not isinstance(row, dict):
                     engine.reject(line_number, row, "record must be a JSON object")
                 else:
                     engine.process(line_number, row)
             except json.JSONDecodeError:
-                engine.reject(line_number, {"raw": line.rstrip("\r\n")}, "invalid JSON")
+                engine.reject(line_number, {"raw": text.rstrip("\r\n")}, "invalid JSON")
+            except RecursionError:
+                engine.reject(line_number, {"raw": text.rstrip("\r\n")}, "JSON nesting is too deep")
             handled_this_run += 1
-
-            if engine.input_records % args.checkpoint_every == 0:
-                write_json(checkpoint, engine.to_state(source_digest))
-            if args.max_records is not None and handled_this_run >= args.max_records:
-                write_json(checkpoint, engine.to_state(source_digest))
-                print(
-                    f"Checkpoint saved after input line {engine.next_line}; "
-                    "rerun the same command without --max-records to resume."
-                )
+            if checkpoint_and_stop_if_requested():
                 return 0
 
     engine.finish()

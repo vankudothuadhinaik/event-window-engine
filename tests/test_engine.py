@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from decimal import Decimal
 
 from eventwindow.core import EngineConfig, EventTimeEngine
 
@@ -82,6 +83,10 @@ class EventTimeEngineTests(unittest.TestCase):
             EventTimeEngine.from_state(state, self.config, "source-b")
         with self.assertRaisesRegex(ValueError, "config"):
             EventTimeEngine.from_state(state, EngineConfig(window_seconds=30), "source-a")
+        incomplete = state.copy()
+        incomplete.pop("completed")
+        with self.assertRaisesRegex(ValueError, "missing required fields"):
+            EventTimeEngine.from_state(incomplete, self.config, "source-a")
 
     def test_timezone_is_required(self) -> None:
         engine = EventTimeEngine(self.config)
@@ -97,6 +102,68 @@ class EventTimeEngineTests(unittest.TestCase):
         self.assertTrue(
             all(item["reason"] == "value must be a JSON number" for item in engine.rejected_records)
         )
+
+    def test_equivalent_decimal_spellings_are_duplicates(self) -> None:
+        engine = EventTimeEngine(self.config)
+        first = row("same-number", "2026-12-01T00:00:10Z", Decimal("1.0"))
+        second = row("same-number", "2026-12-01T00:00:10Z", Decimal("1.00"))
+        engine.process(1, first)
+        engine.process(2, second)
+        self.assertEqual(engine.accepted_events, 1)
+        self.assertEqual(engine.duplicate_events, 1)
+        engine.finish()
+        self.assertEqual(engine.completed[0]["total"], "1")
+
+    def test_large_decimal_aggregation_does_not_round(self) -> None:
+        engine = EventTimeEngine(self.config)
+        timestamp = "2026-12-01T00:00:10Z"
+        engine.process(1, row("large", timestamp, Decimal("1e28")))
+        engine.process(2, row("unit", timestamp, Decimal("1")))
+        engine.finish()
+        self.assertEqual(
+            engine.completed[0]["total"],
+            "10000000000000000000000000001",
+        )
+
+    def test_fractional_watermark_closes_windows_without_precision_loss(self) -> None:
+        engine = EventTimeEngine(self.config)
+        engine.process(1, row("first", "2026-12-01T00:00:10.000001Z"))
+        engine.process(2, row("advance", "2026-12-01T00:01:35.000001Z"))
+        self.assertEqual(len(engine.completed), 1)
+
+    def test_unrepresentable_window_is_rejected_without_advancing_watermark(self) -> None:
+        engine = EventTimeEngine(self.config)
+        engine.process(1, row("overflow", "9999-12-31T23:59:59.999999Z"))
+        self.assertEqual(engine.accepted_events, 0)
+        self.assertIsNone(engine.watermark)
+        self.assertIn("cannot fit", engine.rejected_records[0]["reason"])
+
+    def test_timezone_normalization_overflow_is_rejected(self) -> None:
+        engine = EventTimeEngine(self.config)
+        engine.process(1, row("offset-overflow", "0001-01-01T00:00:00+01:00"))
+        self.assertEqual(engine.accepted_events, 0)
+        self.assertIn("outside the supported", engine.rejected_records[0]["reason"])
+        self.assertIsNone(engine.watermark)
+
+    def test_unreasonably_large_durations_are_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "supported datetime range"):
+            EngineConfig(window_seconds=10**30)
+
+    def test_input_line_numbers_must_increase(self) -> None:
+        engine = EventTimeEngine(self.config)
+        engine.process(1, row("first", "2026-12-01T00:00:10Z"))
+        with self.assertRaisesRegex(ValueError, "strictly increasing"):
+            engine.process(1, row("again", "2026-12-01T00:00:11Z"))
+
+    def test_finish_is_idempotent_and_closes_engine_to_more_input(self) -> None:
+        engine = EventTimeEngine(self.config)
+        engine.process(1, row("first", "2026-12-01T00:00:10Z"))
+        engine.finish()
+        completed = engine.completed.copy()
+        engine.finish()
+        self.assertEqual(engine.completed, completed)
+        with self.assertRaisesRegex(RuntimeError, "after the engine is finished"):
+            engine.process(2, row("second", "2026-12-01T00:00:20Z"))
 
 
 if __name__ == "__main__":

@@ -1,111 +1,120 @@
 # Event Window Engine
 
-A dependency-free Python prototype for processing newline-delimited events by **event time**. It groups events into keyed tumbling windows, advances a watermark, accepts events during a configured lateness grace period, and saves atomic checkpoints that resume from the last committed input line.
+[![Quality](https://github.com/vankudothuadhinaik/event-window-engine/actions/workflows/quality.yml/badge.svg)](https://github.com/vankudothuadhinaik/event-window-engine/actions/workflows/quality.yml)
 
-It is a small learning engine for stream-processing semantics, not a distributed system or a replacement for Apache Flink, Spark Structured Streaming, or Kafka Streams.
+A small, dependency-free Python processor for event-time tumbling windows. It handles out-of-order events, watermarks, bounded lateness, duplicate IDs, and local checkpoint recovery from a JSON Lines file.
+
+This is an educational, single-process prototype. It is not a distributed stream processor or a replacement for Apache Flink, Spark Structured Streaming, or Kafka Streams.
+
+## Capabilities
+
+- UTC-aligned, keyed tumbling windows with exact decimal sums.
+- A watermark based on the maximum event time observed minus a configurable out-of-order allowance.
+- A bounded grace period for late events; events for finalized windows are written to a separate output.
+- Canonical duplicate detection and rejection of conflicting event IDs.
+- Atomic local checkpoints containing window state and the next input line to process.
+- Resume checks that reject changed input files or incompatible window configuration.
+- Deterministic fixture and local CI verification; no cloud account, message broker, or external service is needed.
 
 ## Processing flow
 
-```mermaid
+~~~mermaid
 flowchart LR
     A[JSONL input] --> B[Validate and deduplicate]
     B --> C[Advance event-time watermark]
     C --> D[Keyed tumbling-window state]
-    D -->|watermark plus lateness| E[Window results]
-    C -->|window already final| F[Late-event output]
+    D -->|watermark reaches close time| E[Window results]
+    C -->|window already finalized| F[Late-event output]
     B -->|invalid or conflicting| G[Rejected-record output]
     D --> H[Atomic local checkpoint]
     H -->|resume at saved line| B
-```
+~~~
 
-## What it demonstrates
+## Input contract
 
-- Event-time tumbling windows and deterministic aggregates.
-- Watermarks derived from the maximum event timestamp observed minus an out-of-order allowance.
-- A separate allowed-lateness period before a window is finalized.
-- A late-event output for events arriving after their window is final.
-- Exact duplicate suppression and conflicting event-ID rejection.
-- Atomic local checkpoints containing input position and operator state.
-- Resume protection: a checkpoint is rejected if the input file or window configuration differs.
-- Reproducible fixture, expected outputs, and CI checks with no external services.
+Each non-empty input line must be a JSON object with these fields:
 
-## Data contract
-
-Each non-empty line must be a JSON object with:
-
-| Field | Type | Meaning |
+| Field | Type | Description |
 | --- | --- | --- |
-| event_id | non-empty string | Stable identity used for duplicate detection |
-| key | non-empty string | Aggregation key |
-| event_time | ISO-8601 string with timezone | When the event happened |
-| value | finite JSON number | Value added to the window sum |
+| <code>event_id</code> | Non-empty string | Stable event identity |
+| <code>key</code> | Non-empty string | Window aggregation key |
+| <code>event_time</code> | ISO-8601 string with timezone | When the event happened |
+| <code>value</code> | Finite JSON number | Value included in the window sum |
 
-Identical repeated IDs are counted as duplicates and ignored. A repeated ID with a different canonical payload is written to the rejected-record output. Malformed records are rejected with their input line number and reason. Events for a finalized window go to the late-event output.
+Values support up to 38 significant digits and decimal exponents from -308 through +308. The engine aggregates with decimal arithmetic to avoid binary floating-point rounding.
 
-## Quick start
+Identical event IDs with the same normalized timestamp, key, and numeric value are counted as duplicates and ignored. Reusing an ID with different content is rejected. Blank lines are ignored; malformed JSON, invalid UTF-8, non-object rows, missing fields, invalid timestamps, and unsupported numeric values are written to the rejected-record output with their line number and reason.
+
+## Install and run
 
 Requires Python 3.11 or newer. Runtime code uses only the Python standard library.
 
-~~~powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
+~~~console
 python -m pip install -e .
-event-window examples/events.jsonl --output-dir output
+python -m eventwindow examples/events.jsonl --output-dir output
 ~~~
 
-The demo uses 60-second windows, a 20-second out-of-order allowance, and 15 seconds of allowed lateness. Inspect output/windows.jsonl, output/late-events.jsonl, output/rejected-records.jsonl, and output/summary.json.
+The example uses 60-second windows, a 20-second out-of-order allowance, and 15 seconds of allowed lateness. Results are written to:
 
-To demonstrate checkpoint recovery, stop after three input rows and resume:
+| File | Contents |
+| --- | --- |
+| <code>output/windows.jsonl</code> | Final keyed-window counts and sums |
+| <code>output/late-events.jsonl</code> | Events arriving after their windows are final |
+| <code>output/rejected-records.jsonl</code> | Invalid rows and conflicting IDs |
+| <code>output/summary.json</code> | Input digest, configuration, and processing counts |
+| <code>output/checkpoint.json</code> | Recovery state |
 
-~~~powershell
-event-window examples/events.jsonl --output-dir output --checkpoint-every 2 --max-records 3
-event-window examples/events.jsonl --output-dir output --checkpoint-every 2
+Decimal values in reports are serialized as strings so they retain their exact precision.
+
+## Demonstrate checkpoint recovery
+
+Stop after three input records, then resume with the same input and configuration:
+
+~~~console
+python -m eventwindow examples/events.jsonl --output-dir output --checkpoint-every 2 --max-records 3
+python -m eventwindow examples/events.jsonl --output-dir output --checkpoint-every 2
 ~~~
 
-The first command saves a checkpoint and exits. The second skips already committed input lines and completes processing. Delete output/checkpoint.json to start from the beginning. The checkpoint digest intentionally prevents resuming if the input file changes.
+The first command saves a checkpoint and exits. The second skips lines already recorded in that checkpoint and finishes the file. Resume requires the same input bytes and window configuration. Remove <code>output/checkpoint.json</code> to start over.
 
-## Reproducible example
+## Expected example output
 
-The fixture contains a valid out-of-order event arriving inside the grace period, a later event that closes the first window, a too-late event, and a timezone-free invalid record. A completed run produces:
+The fixture includes an out-of-order event inside the lateness grace period, an event that advances the watermark, an event that is too late, and a timestamp without a timezone. A completed run reports:
 
 ~~~text
 Processing complete: 4 accepted, 0 duplicates, 1 too-late, 1 rejected, 3 windows.
 ~~~
 
-Expected windows.jsonl:
+The first row in <code>windows.jsonl</code> is:
 
 ~~~json
 {"count":2,"key":"orders","total":"60","window_end":"2026-12-01T00:01:00Z","window_start":"2026-12-01T00:00:00Z"}
-{"count":1,"key":"orders","total":"20","window_end":"2026-12-01T00:02:00Z","window_start":"2026-12-01T00:01:00Z"}
-{"count":1,"key":"orders","total":"40","window_end":"2026-12-01T00:03:00Z","window_start":"2026-12-01T00:02:00Z"}
 ~~~
-
-The result is deterministic because the engine uses only event timestamps, the explicit watermark policy, and a fixed input fixture.
 
 ## Verification
 
-GitHub Actions runs Ruff and the standard-library test suite on every push and pull request. The tests check watermark progression, allowed and too-late events, duplicate/conflicting IDs, timezone validation, and equivalent results after checkpoint recovery.
+GitHub Actions runs Ruff linting and formatting checks plus the standard-library test suite. The tests cover watermark and lateness boundaries, decimal precision, duplicate and conflicting IDs, timezone validation, datetime limits, checkpoint validation, malformed input, and end-to-end CLI resume.
 
-Run the same checks locally:
+Run the checks locally:
 
-~~~powershell
+~~~console
 ruff check src tests
 ruff format --check src tests
 python -m unittest discover -s tests -v
 ~~~
 
-## Design boundaries
+## Scope and limitations
 
-- One local process and one ordered input file; no Kafka connector or distributed coordination.
-- Fixed tumbling windows; no joins, sessions, triggers, or dynamic schemas.
-- The checkpoint records all seen event IDs and results, so state grows with the input. It is designed for a small demonstration, not unbounded production streams.
-- Atomic checkpoint replacement assumes a local filesystem with same-directory rename semantics. It does not provide distributed exactly-once delivery or coordinate output commits with an external sink.
-- The engine emits final outputs as local files after end-of-input. It does not claim production-grade durability or service-level performance.
+- Processes one local file in one process; there is no Kafka connector or distributed coordination.
+- Implements fixed tumbling windows only; joins, session windows, dynamic schemas, and distributed state are out of scope.
+- Checkpoints retain seen event IDs and aggregate state, so memory and checkpoint size grow with input.
+- Checkpoint replacement is atomic on the local filesystem. The checkpoint and four output files are not committed as one transaction; rerunning the unchanged file reconstructs the outputs.
+- It does not provide distributed exactly-once delivery, production durability, or service-level performance guarantees.
 
-## Concepts and references
+## Concepts
 
-The project uses the event-time, watermark, allowed-lateness, and checkpoint vocabulary described in the [Apache Flink time concepts](https://nightlies.apache.org/flink/flink-docs-release-2.3/docs/concepts/time/) and [checkpoint documentation](https://nightlies.apache.org/flink/flink-docs-release-2.3/docs/ops/state/checkpoints/). This is an independent, intentionally small implementation; it does not copy Flink code or claim Flink compatibility.
+The project uses event-time, watermark, allowed-lateness, and checkpoint terminology described in [Apache Flink's time concepts](https://nightlies.apache.org/flink/flink-docs-release-2.3/docs/concepts/time/) and [checkpoint documentation](https://nightlies.apache.org/flink/flink-docs-release-2.3/docs/ops/state/checkpoints/). This is an independent, intentionally small implementation and does not claim Flink compatibility.
 
 ## License
 
-MIT. See LICENSE.
+MIT. See [LICENSE](LICENSE).
