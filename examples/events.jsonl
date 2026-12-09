@@ -1,0 +1,6 @@
+{"event_id":"evt-001","key":"orders","event_time":"2026-12-01T00:00:10Z","value":10}
+{"event_id":"evt-002","key":"orders","event_time":"2026-12-01T00:01:10Z","value":20}
+{"event_id":"evt-003","key":"orders","event_time":"2026-12-01T00:00:40Z","value":50}
+{"event_id":"evt-004","key":"orders","event_time":"2026-12-01T00:02:15Z","value":40}
+{"event_id":"evt-005","key":"orders","event_time":"2026-12-01T00:00:45Z","value":999}
+{"event_id":"evt-006","key":"orders","event_time":"2026-12-01 00:03:00","value":1}
