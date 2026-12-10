@@ -8,3 +8,4 @@ dist/
 output/
 .coverage
 .DS_Store
+site/py/

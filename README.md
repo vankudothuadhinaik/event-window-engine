@@ -6,6 +6,10 @@ A small, dependency-free Python processor for event-time tumbling windows. It ha
 
 This is an educational, single-process prototype. It is not a distributed stream processor or a replacement for Apache Flink, Spark Structured Streaming, or Kafka Streams.
 
+## Live demo
+
+**[Run it in your browser](https://vankudothuadhinaik.github.io/event-window-engine/)**: edit the events, change the window and lateness settings, and see which rows are accepted, late, duplicate or rejected, line by line. The page runs this exact Python engine in the browser with [Pyodide](https://pyodide.org); nothing is uploaded. Source: [`site/`](site/).
+
 ## Capabilities
 
 - UTC-aligned, keyed tumbling windows with exact decimal sums.
