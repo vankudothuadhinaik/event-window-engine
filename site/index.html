@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Event-time window demo · event-window-engine</title>
+<meta name="description" content="Run a Python event-time window engine in your browser: watermarks, late events, duplicates and rejected rows.">
+<style>
+  :root { --bg:#0f1419; --panel:#171d25; --line:#2a323d; --text:#e6e9ee; --mute:#8b95a3; --ok:#2ea66b; --warn:#d9a441; --bad:#e05a5a; --accent:#5aa0ff; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+  main { max-width:1040px; margin:0 auto; padding:24px 16px 48px; }
+  h1 { font-size:22px; margin:0 0 4px; } h2 { font-size:13px; text-transform:uppercase; letter-spacing:.06em; color:var(--mute); margin:0 0 10px; }
+  p.lead { color:var(--mute); margin:0 0 20px; max-width:72ch; } a { color:var(--accent); }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:16px; } @media (max-width:800px){ .grid{grid-template-columns:1fr;} }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:14px; margin-bottom:16px; }
+  textarea { width:100%; height:210px; background:#0f1419; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:8px; font:12.5px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace; resize:vertical; }
+  .cfg { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; margin:10px 0; }
+  label { display:flex; flex-direction:column; font-size:12px; color:var(--mute); gap:3px; }
+  input { background:#0f1419; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:7px 8px; font:inherit; width:100%; }
+  button { background:var(--accent); color:#06121f; border:0; border-radius:6px; padding:8px 14px; font:inherit; font-weight:600; cursor:pointer; } button:disabled { opacity:.5; cursor:wait; }
+  button.ghost { background:transparent; color:var(--text); border:1px solid var(--line); font-weight:500; margin-left:6px; }
+  table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; font-size:13px; }
+  th { text-align:left; font-weight:500; color:var(--mute); font-size:12px; padding:3px 6px; } td { padding:3px 6px; border-top:1px solid #1d242d; vertical-align:top; word-break:break-word; }
+  .tag { display:inline-block; padding:0 7px; border-radius:10px; font-size:12px; border:1px solid currentColor; white-space:nowrap; }
+  .accepted { color:var(--ok); } .late { color:var(--warn); } .toolate, .rejected { color:var(--bad); } .duplicate { color:var(--mute); }
+  .stats { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:10px; } .stat { background:#0f1419; border:1px solid var(--line); border-radius:6px; padding:6px 10px; } .stat b { display:block; font-size:18px; }
+  .msg { color:var(--mute); font-size:13px; margin-top:8px; min-height:1.4em; } .err { color:var(--bad); }
+  footer { margin-top:8px; color:var(--mute); font-size:13px; } code { background:#0f1419; padding:0 4px; border-radius:3px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Event-time window demo</h1>
+  <p class="lead">Edit the events, change the windows or lateness, and run. This is the real Python engine from
+  <a href="https://github.com/vankudothuadhinaik/event-window-engine">event-window-engine</a> running in your browser through WebAssembly (Pyodide). Nothing is uploaded; your data stays on this page.</p>
+
+  <div class="grid">
+    <div>
+      <section class="panel">
+        <h2>Events (JSON Lines)</h2>
+        <textarea id="input" spellcheck="false"></textarea>
+        <div class="cfg">
+          <label>Window (seconds)<input id="window" type="number" min="1" value="60"></label>
+          <label>Out-of-order allowance (s)<input id="ooo" type="number" min="0" value="20"></label>
+          <label>Allowed lateness (s)<input id="late" type="number" min="0" value="15"></label>
+        </div>
+        <button id="run" disabled>Loading engine…</button>
+        <button class="ghost" id="example">Reset example</button>
+        <div class="msg" id="msg">Downloading the Python runtime (about 10 MB, first visit only)…</div>
+      </section>
+      <section class="panel">
+        <h2>How to read it</h2>
+        <p style="color:var(--mute);margin:0">The <b>watermark</b> is the newest event time seen minus the out-of-order allowance. A window closes once the watermark passes its end plus the allowed lateness; later events for it are <span class="tag toolate">too late</span>. Try setting the out-of-order allowance and the allowed lateness to 0: line 3 stops being accepted and becomes too late.</p>
+      </section>
+    </div>
+
+    <div>
+      <section class="panel">
+        <h2>What happened to each line</h2>
+        <div class="stats" id="stats"></div>
+        <table><thead><tr><th>Line</th><th>Outcome</th><th>Watermark after</th></tr></thead><tbody id="trace"><tr><td colspan="3" style="color:var(--mute)">Run to see results.</td></tr></tbody></table>
+      </section>
+      <section class="panel">
+        <h2>Windows</h2>
+        <table><thead><tr><th>Key</th><th>Start</th><th>End</th><th>Count</th><th>Sum</th></tr></thead><tbody id="windows"></tbody></table>
+      </section>
+      <section class="panel">
+        <h2>Rejected and too-late rows</h2>
+        <table><thead><tr><th>Line</th><th>Reason</th></tr></thead><tbody id="problems"></tbody></table>
+      </section>
+    </div>
+  </div>
+  <footer>Educational single-process prototype, not a replacement for Flink or Kafka Streams. The Python source is loaded from <code>py/eventwindow/</code>, copied from <code>src/</code> when the site is deployed.</footer>
+</main>
+
+<script src="https://cdn.jsdelivr.net/pyodide/v0.27.8/full/pyodide.js" crossorigin="anonymous"></script>
+<script src="app.js"></script>
+</body>
+</html>
